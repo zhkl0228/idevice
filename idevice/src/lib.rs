@@ -416,6 +416,20 @@ impl Idevice {
         self.send_raw_with_progress(message, |_| async {}, ()).await
     }
 
+    /// Sends `parts` one after another, then flushes: without joining them into one
+    /// message first, so a large payload is not copied for a small header
+    pub async fn send_raw_parts(&mut self, parts: &[&[u8]]) -> Result<(), IdeviceError> {
+        if let Some(socket) = &mut self.socket {
+            for part in parts {
+                socket.write_all(part).await?;
+            }
+            socket.flush().await?;
+            Ok(())
+        } else {
+            Err(IdeviceError::NoEstablishedConnection)
+        }
+    }
+
     /// Sends raw binary data via vectored I/O
     ///
     /// # Arguments
