@@ -108,6 +108,7 @@ static GLOBAL_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
     runtime::Builder::new_multi_thread()
         .enable_io()
         .enable_time()
+        .on_thread_start(set_thread_qos)
         .build()
         .unwrap()
 });
@@ -115,11 +116,25 @@ static GLOBAL_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
 static LOCAL_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
     runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_start(set_thread_qos)
         .build()
         .unwrap()
 });
 
 static GLOBAL_TIMEOUT: AtomicU64 = AtomicU64::new(5);
+
+/// Gives a runtime thread the QoS of work a user waits for. On Apple's platforms a
+/// thread without one may be run on the efficiency cores; these threads run the
+/// tunnels' TCP stack and their TLS encryption, which a transfer through them waits on.
+fn set_thread_qos() {
+    #[cfg(target_vendor = "apple")]
+    {
+        let rc = unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+        };
+        assert_eq!(rc, 0, "pthread_set_qos_class_self_np failed: {rc}");
+    }
+}
 
 /// Spawn the future on the global runtime and block current (FFI) thread until result.
 /// F and R must be Send + 'static.
