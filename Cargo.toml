@@ -4,7 +4,14 @@ resolver = "2"
 members = ["ffi", "idevice", "tests", "tools"]
 
 [profile.release]
-opt-level = "z"
+# For speed: a tunnel's TCP stack and TLS run on one core, and "z" (the smallest code)
+# kept an upload through them near 40 MB/s with that core busy all the time
+opt-level = 3
 codegen-units = 1
 lto = true
 panic = "abort"
+
+[patch.crates-io]
+# jktcp 0.1.8 with a sliding window (0.1.1 stops and waits for each segment's ACK), and
+# segments built with fewer copies
+jktcp = { git = "https://github.com/zhkl0228/jktcp", rev = "a6ada1f73b5407b044121bb3acaaddd3e1128044" }
