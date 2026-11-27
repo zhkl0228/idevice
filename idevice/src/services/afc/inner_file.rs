@@ -16,6 +16,8 @@ use crate::{
 
 /// Maximum transfer size for file operations (1MB)
 const MAX_TRANSFER: u64 = 1024 * 1024; // this is what libimobiledevice uses in it's afcclient
+/// Write requests sent ahead of their replies (see `write`): 32 MiB in flight
+const WRITE_PIPELINE: usize = 32;
 
 fn chunk_number(n: usize, chunk_size: usize) -> impl Iterator<Item = usize> {
     (0..n)
@@ -42,6 +44,8 @@ pub(crate) struct InnerFileDescriptor<'a> {
     pub(crate) client: &'a mut AfcClient,
     pub(crate) fd: u64,
     pub(crate) path: String,
+    /// Write requests whose replies are still to be read (see `write`)
+    pub(crate) unanswered_writes: usize,
 
     pub(crate) pending_fut: Option<BoxFuture<'a, Result<PendingResult, IdeviceError>>>,
     pub(crate) _m: std::marker::PhantomPinned,
@@ -53,6 +57,8 @@ pub(crate) struct OwnedInnerFileDescriptor {
     pub(crate) client: AfcClient,
     pub(crate) fd: u64,
     pub(crate) path: String,
+    /// Write requests whose replies are still to be read (see `write`)
+    pub(crate) unanswered_writes: usize,
 
     pub(crate) pending_fut: Option<OwnedBoxFuture>,
     pub(crate) _m: std::marker::PhantomPinned,
@@ -68,6 +74,8 @@ crate::impl_to_structs!(InnerFileDescriptor<'_>, OwnedInnerFileDescriptor; {
     ) -> Result<AfcPacket, IdeviceError> {
         // SAFETY: we don't modify pinned fileds, it's ok
         let this = unsafe { self.get_unchecked_mut() };
+        // Their replies come first: afcd answers in request order
+        this.collect_writes().await?;
 
         let header_len = header_payload.len() as u64 + AfcPacketHeader::LEN;
         let header = AfcPacketHeader {
@@ -179,14 +187,47 @@ crate::impl_to_structs!(InnerFileDescriptor<'_>, OwnedInnerFileDescriptor; {
 
     /// Writes data to the file
     ///
+    /// The chunks are pipelined: up to [`WRITE_PIPELINE`] write requests are sent before
+    /// their status replies are read, which afcd sends in request order. Waiting for each
+    /// reply before the next request cost a round trip per chunk. The last replies are left
+    /// to be read by the next request on this file, its close included, so that a caller
+    /// writing a file piece by piece keeps the requests flowing between its calls: an error
+    /// status fails that later request. After an error the client is not to be used.
+    ///
     /// # Arguments
     /// * `bytes` - Data to write to the file
-    pub async fn write(mut self: Pin<&mut Self>, bytes: &[u8]) -> Result<(), IdeviceError> {
+    pub async fn write(self: Pin<&mut Self>, bytes: &[u8]) -> Result<(), IdeviceError> {
+        // SAFETY: we don't modify pinned fileds, it's ok
+        let this = unsafe { self.get_unchecked_mut() };
+        let fd = this.fd.to_le_bytes();
         for chunk in bytes.chunks(MAX_TRANSFER as usize) {
-            let header_payload = self.as_ref().fd.to_le_bytes().to_vec();
-            self.as_mut()
-                .send_packet(AfcOpcode::Write, header_payload, chunk.to_vec())
-                .await?;
+            if this.unanswered_writes == WRITE_PIPELINE {
+                this.client.read().await?;
+                this.unanswered_writes -= 1;
+            }
+            let header_len = fd.len() as u64 + AfcPacketHeader::LEN;
+            let header = AfcPacketHeader {
+                magic: MAGIC,
+                entire_len: header_len + chunk.len() as u64,
+                header_payload_len: header_len,
+                packet_num: this.client.package_number,
+                operation: AfcOpcode::Write,
+            };
+            this.client.package_number += 1;
+            let mut head = header.serialize();
+            head.extend_from_slice(&fd);
+            // The chunk is sent from the caller's buffer, not copied into a packet
+            this.client.idevice.send_raw_parts(&[&head, chunk]).await?;
+            this.unanswered_writes += 1;
+        }
+        Ok(())
+    }
+
+    /// Reads the replies [`Self::write`] left unread
+    async fn collect_writes(&mut self) -> Result<(), IdeviceError> {
+        while self.unanswered_writes > 0 {
+            self.client.read().await?;
+            self.unanswered_writes -= 1;
         }
         Ok(())
     }
@@ -231,8 +272,14 @@ crate::impl_to_structs!(InnerFileDescriptor<'_>, OwnedInnerFileDescriptor; {
             // move the entire buffer into the future so we don't have to store it somewhere
             let pined_this = Pin::new_unchecked(&mut *this);
             let buf = buf.to_vec();
-            let fut =
-                async move { pined_this.write(&buf).await.map(|_| PendingResult::Empty) }.boxed();
+            // Unlike `write`, a poll_write is done once afcd has answered it
+            let fut = async move {
+                let mut pined_this = pined_this;
+                pined_this.as_mut().write(&buf).await?;
+                pined_this.get_unchecked_mut().collect_writes().await?;
+                Ok(PendingResult::Empty)
+            }
+            .boxed();
 
             (&mut *this).pending_fut = Some(fut);
         }
@@ -324,6 +371,8 @@ impl OwnedInnerFileDescriptor {
         Ok(unsafe { Pin::into_inner_unchecked(self) }.client)
     }
 
+    /// Takes the client out without closing the file. Replies [`Self::write`] left unread
+    /// stay unread: the client is not to be used after a write unless the file is closed.
     pub fn get_inner_afc(self: Pin<Box<Self>>) -> AfcClient {
         unsafe { Pin::into_inner_unchecked(self).client }
     }
