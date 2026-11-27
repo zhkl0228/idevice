@@ -167,53 +167,67 @@ fn derive_key_block(
 }
 
 fn compute_mac(mac_key: &[u8], seq: u64, ct: u8, data: &[u8], suite: CipherSuite) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&seq.to_be_bytes());
-    buf.extend_from_slice(&[ct, 0x03, 0x03]);
-    buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    buf.extend_from_slice(data);
-
+    // The MAC's input, seq | type | version | length | data, fed in parts: not joined into
+    // a copy of the data first
+    let header = [ct, 0x03, 0x03];
+    let length = (data.len() as u16).to_be_bytes();
     match suite {
         CipherSuite::Aes128CbcSha => {
             let mut mac = HmacSha1::new_from_slice(mac_key).unwrap();
-            mac.update(&buf);
+            mac.update(&seq.to_be_bytes());
+            mac.update(&header);
+            mac.update(&length);
+            mac.update(data);
             mac.finalize().into_bytes().to_vec()
         }
         CipherSuite::Aes256CbcSha384 => {
             let mut mac = HmacSha384::new_from_slice(mac_key).unwrap();
-            mac.update(&buf);
+            mac.update(&seq.to_be_bytes());
+            mac.update(&header);
+            mac.update(&length);
+            mac.update(data);
             mac.finalize().into_bytes().to_vec()
         }
     }
 }
 
+/// The whole TLS record of `plaintext`: its header, then the IV, and the plaintext, MAC
+/// and padding encrypted. It is built in one buffer, the plaintext copied into it once
+/// and encrypted where it lies.
 fn encrypt_record(keys: &KeyBlock, seq: u64, ct: u8, plaintext: &[u8]) -> Vec<u8> {
     let mac = compute_mac(&keys.client_mac_key, seq, ct, plaintext, keys.suite);
 
-    let mut payload = plaintext.to_vec();
-    payload.extend_from_slice(&mac);
-
     // PKCS#7 padding (block size = 16 for both AES-128 and AES-256)
-    let pad_len = 16 - (payload.len() % 16);
-    payload.extend(std::iter::repeat_n(pad_len as u8 - 1, pad_len));
+    let content_len = plaintext.len() + mac.len();
+    let pad_len = 16 - (content_len % 16);
+    let body_len = 16 + content_len + pad_len;
 
     let mut iv = [0u8; 16];
     rand::fill(&mut iv);
 
-    let ciphertext = match keys.suite {
+    let mut record = Vec::with_capacity(5 + body_len);
+    record.extend_from_slice(&[ct, 0x03, 0x03]);
+    record.extend_from_slice(&(body_len as u16).to_be_bytes());
+    record.extend_from_slice(&iv);
+    record.extend_from_slice(plaintext);
+    record.extend_from_slice(&mac);
+    record.extend(std::iter::repeat_n(pad_len as u8 - 1, pad_len));
+
+    let blocks = &mut record[5 + 16..];
+    let blocks_len = blocks.len();
+    match keys.suite {
         CipherSuite::Aes128CbcSha => {
-            let enc = Aes128CbcEnc::new(keys.client_write_key[..16].into(), &iv.into());
-            enc.encrypt_padded_vec_mut::<aes::cipher::block_padding::NoPadding>(&payload)
+            Aes128CbcEnc::new(keys.client_write_key[..16].into(), &iv.into())
+                .encrypt_padded_mut::<aes::cipher::block_padding::NoPadding>(blocks, blocks_len)
+                .expect("the padding fills the last block");
         }
         CipherSuite::Aes256CbcSha384 => {
-            let enc = Aes256CbcEnc::new(keys.client_write_key[..32].into(), &iv.into());
-            enc.encrypt_padded_vec_mut::<aes::cipher::block_padding::NoPadding>(&payload)
+            Aes256CbcEnc::new(keys.client_write_key[..32].into(), &iv.into())
+                .encrypt_padded_mut::<aes::cipher::block_padding::NoPadding>(blocks, blocks_len)
+                .expect("the padding fills the last block");
         }
-    };
-
-    let mut result = iv.to_vec();
-    result.extend_from_slice(&ciphertext);
-    result
+    }
+    record
 }
 
 fn decrypt_record(
@@ -457,10 +471,8 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let vd = finished_verify_data(&master, b"client finished", &transcript, suite);
     let fin = make_handshake(HS_FINISHED, &vd);
     transcript.extend_from_slice(&fin);
-    let enc_fin = encrypt_record(&keys, 0, CT_HANDSHAKE, &fin);
-    stream
-        .write_all(&make_record(CT_HANDSHAKE, &enc_fin))
-        .await?;
+    let fin_record = encrypt_record(&keys, 0, CT_HANDSHAKE, &fin);
+    stream.write_all(&fin_record).await?;
     stream.flush().await?;
     debug!("Sent encrypted Finished");
 
@@ -543,11 +555,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsPskStream<S> {
     /// Encrypt and send application data, splitting into multiple TLS records if needed.
     pub async fn write_app_data(&mut self, data: &[u8]) -> Result<(), IdeviceError> {
         for chunk in data.chunks(TLS_MAX_PLAINTEXT) {
-            let encrypted = encrypt_record(&self.keys, self.write_seq, CT_APPLICATION_DATA, chunk);
+            let record = encrypt_record(&self.keys, self.write_seq, CT_APPLICATION_DATA, chunk);
             self.write_seq += 1;
-            self.inner
-                .write_all(&make_record(CT_APPLICATION_DATA, &encrypted))
-                .await?;
+            self.inner.write_all(&record).await?;
         }
         self.inner.flush().await?;
         Ok(())
@@ -673,15 +683,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
         let chunk = &data[..data.len().min(TLS_MAX_PLAINTEXT)];
 
         // Encrypt the new data into a TLS record
-        let encrypted = encrypt_record(&this.keys, this.write_seq, CT_APPLICATION_DATA, chunk);
-        let record = make_record(CT_APPLICATION_DATA, &encrypted);
+        let mut record = encrypt_record(&this.keys, this.write_seq, CT_APPLICATION_DATA, chunk);
         this.write_seq += 1;
 
         match Pin::new(&mut this.inner).poll_write(cx, &record) {
             Poll::Ready(Ok(written)) => {
                 if written < record.len() {
                     // Buffer the unsent remainder
-                    this.write_buf.extend_from_slice(&record[written..]);
+                    record.drain(..written);
+                    this.write_buf = record;
                 }
                 Poll::Ready(Ok(chunk.len()))
             }
@@ -717,5 +727,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// A record `encrypt_record` builds in one buffer decrypts, as the peer would, to its
+    /// plaintext, for both suites and lengths around the block size and the record limit
+    #[test]
+    fn encrypted_record_decrypts_to_its_plaintext() {
+        for suite in [CipherSuite::Aes128CbcSha, CipherSuite::Aes256CbcSha384] {
+            let keys = KeyBlock {
+                client_mac_key: (0..suite.mac_key_len() as u8).collect(),
+                server_mac_key: vec![0; suite.mac_key_len()],
+                client_write_key: (100..100 + suite.enc_key_len() as u8).collect(),
+                server_write_key: vec![0; suite.enc_key_len()],
+                suite,
+            };
+            for len in [1usize, 15, 16, 17, 1500, 16000, TLS_MAX_PLAINTEXT] {
+                let plaintext: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+                let record = encrypt_record(&keys, 42, CT_APPLICATION_DATA, &plaintext);
+                assert_eq!(record[..3], [CT_APPLICATION_DATA, 0x03, 0x03]);
+                let body_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+                assert_eq!(body_len, record.len() - 5, "{len} bytes");
+                assert_eq!((body_len - 16) % 16, 0, "{len} bytes");
+                let decrypted =
+                    decrypt_record(&keys, false, 42, CT_APPLICATION_DATA, &record[5..]).unwrap();
+                assert_eq!(decrypted, plaintext, "{len} bytes");
+            }
+        }
     }
 }
