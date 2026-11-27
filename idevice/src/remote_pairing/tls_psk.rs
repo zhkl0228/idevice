@@ -690,9 +690,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
                 Poll::Ready(Err(e))
             }
             Poll::Pending => {
-                // Buffer the entire record for later flush
+                // The record is buffered, to go out before anything else: `chunk` is taken.
+                // Pending would have the caller write it again, into a second record.
                 this.write_buf = record;
-                Poll::Pending
+                Poll::Ready(Ok(chunk.len()))
             }
         }
     }
