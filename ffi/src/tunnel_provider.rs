@@ -262,10 +262,20 @@ pub unsafe extern "C" fn tunnel_create_remotexpc(
 
         // RPPairing over RemoteXPC
         let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect(rpf, async || get_pin(pin_callback, &ctx))
-            .await?;
+        // The handshake bounded as the connect is: one once waited on the
+        // device's answer for good, made while another tunnel of the app's
+        // was open (iOS 27.2.1, 2026-12-01)
+        let secs = crate::GLOBAL_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed) * 3;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(secs),
+            rpc.connect(rpf, async || get_pin(pin_callback, &ctx)),
+        )
+        .await
+        .map_err(|_| IdeviceError::InternalError(format!("pair-verify: no answer in {secs} s")))??;
 
-        finish_tunnel(&mut rpc, socket_addr).await
+        tokio::time::timeout(std::time::Duration::from_secs(secs), finish_tunnel(&mut rpc, socket_addr))
+            .await
+            .map_err(|_| IdeviceError::InternalError(format!("the tunnel's setup: no answer in {secs} s")))?
     });
 
     match res {
@@ -331,10 +341,20 @@ pub unsafe extern "C" fn tunnel_create_rppairing(
         let conn = RpPairingSocket::new(stream);
 
         let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect(rpf, async || get_pin(pin_callback, &ctx))
-            .await?;
+        // The handshake bounded as the connect is: one once waited on the
+        // device's answer for good, made while another tunnel of the app's
+        // was open (iOS 27.2.1, 2026-12-01)
+        let secs = crate::GLOBAL_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed) * 3;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(secs),
+            rpc.connect(rpf, async || get_pin(pin_callback, &ctx)),
+        )
+        .await
+        .map_err(|_| IdeviceError::InternalError(format!("pair-verify: no answer in {secs} s")))??;
 
-        finish_tunnel(&mut rpc, socket_addr).await
+        tokio::time::timeout(std::time::Duration::from_secs(secs), finish_tunnel(&mut rpc, socket_addr))
+            .await
+            .map_err(|_| IdeviceError::InternalError(format!("the tunnel's setup: no answer in {secs} s")))?
     });
 
     match res {
