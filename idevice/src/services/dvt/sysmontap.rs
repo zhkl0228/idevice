@@ -1,5 +1,7 @@
 //! Sysmontap service - System monitoring tap for processes and system stats
 
+use std::collections::VecDeque;
+
 use plist::{Dictionary, Value};
 
 use super::message::AuxValue;
@@ -42,6 +44,10 @@ pub struct SysmontapSample {
 #[derive(Debug)]
 pub struct SysmontapClient<'a, R: ReadWrite> {
     channel: Channel<'a, R>,
+    /// Rows of a message read and not yet returned: the device pushes several
+    /// in one (a row of the system's and one of the processes'), and each is
+    /// a sample of its own
+    pending: VecDeque<Dictionary>,
 }
 
 impl<'a, R: ReadWrite> SysmontapClient<'a, R> {
@@ -49,7 +55,10 @@ impl<'a, R: ReadWrite> SysmontapClient<'a, R> {
         let channel = client
             .make_channel(obf!("com.apple.instruments.server.services.sysmontap"))
             .await?;
-        Ok(Self { channel })
+        Ok(Self {
+            channel,
+            pending: VecDeque::new(),
+        })
     }
 
     /// Sends the configuration to the device. No reply expected.
@@ -115,9 +124,14 @@ impl<'a, R: ReadWrite> SysmontapClient<'a, R> {
     }
 
     /// Reads the next sysmontap data row.
-    /// The device pushes arrays of row dicts; we iterate until we find one with data.
+    /// The device pushes arrays of row dicts; each one with data is a sample,
+    /// returned in turn (a message's first alone lost the processes' row that
+    /// followed the system's: iOS 27.2.1, 2026-12-01).
     pub async fn next_sample(&mut self) -> Result<SysmontapSample, IdeviceError> {
         loop {
+            if let Some(dict) = self.pending.pop_front() {
+                return Ok(parse_sample_dict(dict));
+            }
             let msg = self.channel.read_message().await?;
             let Some(decoded) = msg.data else { continue };
 
@@ -134,7 +148,7 @@ impl<'a, R: ReadWrite> SysmontapClient<'a, R> {
                         || dict.contains_key("System")
                         || dict.contains_key("SystemCPUUsage"))
                 {
-                    return Ok(parse_sample_dict(dict));
+                    self.pending.push_back(dict);
                 }
             }
         }
